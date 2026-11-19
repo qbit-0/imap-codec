@@ -94,6 +94,12 @@ impl Fragmentizer {
         }
     }
 
+    /// Changes the maximum message size, for example once a session has
+    /// authenticated. It applies to the bytes parsed from now on.
+    pub fn set_max_message_size(&mut self, max_message_size: Option<u32>) {
+        self.max_message_size = max_message_size;
+    }
+
     /// Creates a `Fragmentizer` without a maximum message size.
     ///
     /// <div class="warning">
