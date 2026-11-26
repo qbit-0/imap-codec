@@ -79,6 +79,11 @@ pub struct Fragmentizer {
     parser: Option<Parser>,
 }
 
+/// The capacity a message buffer keeps for the next message. A bigger one, left behind by a
+/// large message, is freed instead, so an idle connection does not go on holding it
+/// (MailSite #2896).
+const RETAINED_MESSAGE_CAPACITY: usize = 64 * 1024;
+
 impl Fragmentizer {
     /// Creates a `Fragmentizer` with a maximum message size.
     ///
@@ -133,7 +138,7 @@ impl Fragmentizer {
                 // Start next message
                 self.max_message_size_exceeded = false;
                 self.message_poisoned = false;
-                self.message_buffer.clear();
+                clear_message_buffer(&mut self.message_buffer);
                 self.parser.insert(Parser::Line(LineParser::new(0)))
             }
         };
@@ -206,6 +211,17 @@ impl Fragmentizer {
         &self.message_buffer
     }
 
+    /// Takes the bytes of the current message out of the `Fragmentizer`, so a decoded message
+    /// can own them instead of copying them (MailSite #2896).
+    ///
+    /// Call it once the message is complete and decoded, or right before
+    /// [`Fragmentizer::skip_message`]: [`Fragmentizer::message_bytes`] and
+    /// [`Fragmentizer::decode_message`] see no bytes of the message afterwards. The next call of
+    /// [`Fragmentizer::progress`] starts the next message as usual.
+    pub fn take_message_bytes(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.message_buffer)
+    }
+
     /// Returns whether the size limit is exceeded for the current message.
     pub fn is_max_message_size_exceeded(&self) -> bool {
         self.max_message_size_exceeded
@@ -226,7 +242,7 @@ impl Fragmentizer {
     pub fn skip_message(&mut self) {
         self.max_message_size_exceeded = false;
         self.message_poisoned = false;
-        self.message_buffer.clear();
+        clear_message_buffer(&mut self.message_buffer);
         self.parser = Some(Parser::Line(LineParser::new(0)));
     }
 
@@ -295,6 +311,16 @@ impl Fragmentizer {
             .max_message_size
             .map(|size| size as usize - self.message_buffer.len());
 
+        let kept_byte_count = match remaining_size {
+            Some(remaining_size) => remaining_size.min(parsed_byte_count),
+            None => parsed_byte_count,
+        };
+        reserve_message_bytes(
+            &mut self.message_buffer,
+            self.parser.as_ref(),
+            kept_byte_count,
+        );
+
         // Add bytes to the message buffer
         match remaining_size {
             Some(remaining_size) if remaining_size < parsed_byte_count => {
@@ -307,6 +333,35 @@ impl Fragmentizer {
             }
         }
     }
+}
+
+/// Empties a message buffer for the next message, freeing it when a large message left it big.
+fn clear_message_buffer(message_buffer: &mut Vec<u8>) {
+    if message_buffer.capacity() > RETAINED_MESSAGE_CAPACITY {
+        *message_buffer = Vec::new();
+    } else {
+        message_buffer.clear();
+    }
+}
+
+/// Makes room for `additional` more bytes in a message buffer (MailSite #2896). It grows by
+/// doubling, as a `Vec` does, but inside a literal never past the literal's end plus the CRLF
+/// that usually ends the command, so a large literal (an APPEND's message) ends up in a buffer
+/// of about its own size, not up to twice that.
+fn reserve_message_bytes(message_buffer: &mut Vec<u8>, parser: Option<&Parser>, additional: usize) {
+    let needed = message_buffer.len() + additional;
+    if needed <= message_buffer.capacity() {
+        return;
+    }
+    let mut target = message_buffer.capacity().saturating_mul(2).max(needed);
+    if let Some(Parser::Literal(literal)) = parser {
+        // `end + remaining` stays the literal's end while it is parsed.
+        let literal_end = literal.end + literal.remaining as usize + 2;
+        if literal_end >= needed {
+            target = target.min(literal_end);
+        }
+    }
+    message_buffer.reserve_exact(target - message_buffer.len());
 }
 
 /// Stateful parser for the next fragment.
@@ -636,6 +691,61 @@ mod tests {
     use crate::{
         CommandCodec, ResponseCodec, decode::ResponseDecodeError, fragmentizer::DecodeMessageError,
     };
+
+    #[test]
+    fn fragmentizer_literal_buffer_ends_near_the_literal_size() {
+        // MailSite #2896: a large literal must not leave a buffer of up to twice its size.
+        let length = 3 * 1024 * 1024 + 17;
+        fn progress_within_message(fragmentizer: &mut Fragmentizer) {
+            while !fragmentizer.is_message_complete() && fragmentizer.progress().is_some() {}
+        }
+        let mut fragmentizer = Fragmentizer::without_max_message_size();
+        fragmentizer.enqueue_bytes(format!("A1 APPEND INBOX {{{length}}}\r\n").as_bytes());
+        progress_within_message(&mut fragmentizer);
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut sent = 0;
+        while sent < length {
+            let read = chunk.len().min(length - sent);
+            fragmentizer.enqueue_bytes(&chunk[..read]);
+            sent += read;
+            progress_within_message(&mut fragmentizer);
+        }
+        fragmentizer.enqueue_bytes(b"\r\n");
+        progress_within_message(&mut fragmentizer);
+        assert!(fragmentizer.is_message_complete());
+
+        let bytes = fragmentizer.take_message_bytes();
+        assert!(bytes.ends_with(b"x\r\n"));
+        assert!(
+            bytes.capacity() <= bytes.len() + 64,
+            "{} bytes held in a buffer of {}",
+            bytes.len(),
+            bytes.capacity()
+        );
+        assert!(fragmentizer.message_bytes().is_empty());
+
+        // The next message starts as usual.
+        fragmentizer.enqueue_bytes(b"A2 NOOP\r\n");
+        assert!(fragmentizer.progress().is_some());
+        assert!(fragmentizer.is_message_complete());
+        assert_eq!(fragmentizer.message_bytes(), b"A2 NOOP\r\n");
+    }
+
+    #[test]
+    fn fragmentizer_frees_a_large_buffer_for_the_next_message() {
+        let mut fragmentizer = Fragmentizer::without_max_message_size();
+        let literal = vec![b'x'; 1024 * 1024];
+        fragmentizer.enqueue_bytes(format!("A1 APPEND INBOX {{{}}}\r\n", literal.len()).as_bytes());
+        fragmentizer.enqueue_bytes(&literal);
+        fragmentizer.enqueue_bytes(b"\r\nA2 NOOP\r\n");
+        while !fragmentizer.is_message_complete() || fragmentizer.message_bytes().len() < 1024 {
+            fragmentizer.progress().unwrap();
+        }
+        assert!(fragmentizer.message_buffer.capacity() >= literal.len());
+        fragmentizer.progress().unwrap();
+        assert_eq!(fragmentizer.message_bytes(), b"A2 NOOP\r\n");
+        assert!(fragmentizer.message_buffer.capacity() <= super::RETAINED_MESSAGE_CAPACITY);
+    }
 
     #[test]
     fn fragmentizer_progress_nothing() {
