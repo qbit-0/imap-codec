@@ -151,4 +151,39 @@ mod tests {
         );
         assert!(resp_text(b"[HIGHESTMODSEQ 715194045007] Highest\r\n").is_ok());
     }
+
+    /// RFC 7162 `fetch-mod-resp = "MODSEQ" SP "(" permsg-modsequence ")"`:
+    /// the value is parenthesized, and what is encoded parses back.
+    #[test]
+    fn fetch_modseq_is_encoded_in_parentheses() {
+        use std::num::{NonZeroU32, NonZeroU64};
+
+        use imap_types::{
+            core::Vec1,
+            fetch::MessageDataItem,
+            response::{Data, Response},
+        };
+
+        use crate::testing::{known_answer_test_encode, kat_inverse_response};
+
+        known_answer_test_encode((
+            MessageDataItem::ModSeq(NonZeroU64::new(7).unwrap()),
+            b"MODSEQ (7)".as_ref(),
+        ));
+        kat_inverse_response(&[(
+            b"* 1 FETCH (UID 4 MODSEQ (12))\r\n".as_ref(),
+            b"".as_ref(),
+            Response::Data(
+                Data::fetch(
+                    NonZeroU32::new(1).unwrap(),
+                    Vec1::try_from(vec![
+                        MessageDataItem::Uid(NonZeroU32::new(4).unwrap()),
+                        MessageDataItem::ModSeq(NonZeroU64::new(12).unwrap()),
+                    ])
+                    .unwrap(),
+                )
+                .unwrap(),
+            ),
+        )]);
+    }
 }
